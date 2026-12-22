@@ -1,5 +1,6 @@
 import { test } from "udone:test";
 import { assert, assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
+import { Channel } from "@okdaichi/golikejs";
 import * as synctest from "github.com/udone-dev/synctest";
 
 import { connect, transfer, WorkerError } from "./worker.ts";
@@ -43,6 +44,8 @@ export function typeErrors(worker: ReturnType<typeof start>): void {
   worker.add(2, 3, new AbortController().signal);
   // @ts-expect-error a generator's call is read, not awaited for a number
   const n: Promise<number> = worker.count("types", 1);
+  // @ts-expect-error a channel of another type
+  worker.takeOne(new Channel<string>());
   // @ts-expect-error a promise, though the function never returns
   const never: string = worker.fail("range");
   void [n, never];
@@ -298,5 +301,117 @@ test("a call waits on synctest's clock", async (t) => {
     await synctest.sleep(3_000);
 
     assertEquals(await pending, 3);
+  });
+});
+
+// drain is all that is left in channel once it closes.
+async function drain<T>(channel: Channel<T>): Promise<T[]> {
+  const all: T[] = [];
+  for (;;) {
+    const [value, ok] = await channel.receive();
+    if (!ok) return all;
+    all.push(value);
+  }
+}
+
+for (const capacity of [0, 2]) {
+  test(`channels carry values both ways while a call runs, with room for ${capacity}`, async () => {
+    using worker = start();
+    const input = new Channel<number>(capacity);
+    const output = new Channel<number>(capacity);
+
+    const done = worker.pipe(input, output);
+    const doubled = drain(output);
+    for (const n of [1, 2, 3]) await input.send(n);
+    input.close();
+
+    assertEquals(await doubled, [2, 4, 6]);
+    await done;
+  });
+}
+
+test("a value waits until the other side takes it", async () => {
+  using worker = start();
+  const input = new Channel<number>();
+  const output = new Channel<number>();
+  const done = worker.pipe(input, output);
+  await input.send(1);
+  const second = input.send(2);
+  const ended = caught(done); // disposing ends it
+
+  // The worker holds 1 until the page receives it, so 2 is not taken yet.
+  await worker.add(0, 0);
+  const before = await worker.seen();
+  const first = await output.receive();
+  await second;
+
+  assertEquals(before, ["took 1"]);
+  assertEquals(first, [2, true]);
+  worker[Symbol.dispose]();
+  await ended;
+});
+
+test("aborting a receive in the worker takes no value", async () => {
+  using worker = start();
+  const input = new Channel<number>();
+  const stop = new AbortController();
+  const aborted = worker.takeOne(input, stop.signal);
+  await worker.add(0, 0);
+  stop.abort();
+  await caught(aborted);
+  // Until the abort reaches the channel, by the worker, a value still goes there.
+  for (let i = 0; i < 2; i++) await worker.add(0, 0);
+
+  const next = worker.takeOne(input);
+  await input.send(7);
+
+  assertEquals(await next, 7);
+});
+
+test("disposing releases a channel the worker waits on", async () => {
+  const input = new Channel<number>(1);
+  const worker = start();
+  const waiting = caught(worker.takeOne(input));
+  await worker.add(0, 0);
+  worker[Symbol.dispose]();
+  await waiting;
+
+  await input.send(7);
+
+  assertEquals(input.length, 1, "the value is still there for another");
+});
+
+test("sending on a closed channel rejects in the worker", async () => {
+  using worker = start();
+  const output = new Channel<number>();
+  output.close();
+
+  const error = await caught(worker.put(output, 1));
+
+  assertInstanceOf(error, Error);
+  assertEquals(error.message, "Channel: send on closed channel");
+});
+
+test("transfer moves a value sent on a channel", async () => {
+  using worker = start();
+  const output = new Channel<ArrayBuffer>();
+
+  const left = worker.putBuffer(output);
+  const [buffer] = await output.receive();
+
+  assertEquals(buffer?.byteLength, 8);
+  assertEquals(await left, 0);
+});
+
+test("a channel waits on synctest's clock", async (t) => {
+  await synctest.test(t, async () => {
+    using worker = start();
+    const input = new Channel<number>();
+    const got = worker.takeOne(input);
+    setTimeout(() => input.send(7), 5_000);
+
+    await synctest.sleep(5_000);
+
+    assertEquals(await got, 7);
   });
 });

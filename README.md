@@ -72,9 +72,36 @@ for await (const frame of decoder.frames(file)) {
 
 The page asks for one value at a time, so the worker makes none that is not read.
 
+## Channels
+
+To send values both ways while a function runs, pass it channels, as a Go function takes them. [golikejs](https://jsr.io/@okdaichi/golikejs)'s `Channel` fits, and so does any object with its `receive`, `send` and `close`:
+
+```ts
+// worker
+import { serve, type Receiver, type Sender } from "github.com/udone-dev/worker";
+
+export const api = serve({
+  async gain(input: Receiver<Float32Array>, output: Sender<Float32Array>): Promise<void> {
+    for await (const samples of input) await output.send(samples.map((s) => s * 2));
+    output.close();
+  },
+});
+
+// page
+import { Channel } from "@okdaichi/golikejs";
+
+const input = new Channel<Float32Array>();
+const output = new Channel<Float32Array>(8);
+const done = audio.gain(input, output); // rejects if the function throws
+```
+
+The channel stays on the page, and the worker asks for each value, so a `send` waits as it does beside the channel: until the value is received, or there is room for it. A slow worker holds its sender back rather than piling up messages. Each value is a round trip between the threads, of some 0.1 ms: send frames, not samples.
+
+In the worker, `receive` and `send` take a `signal`. Aborting a `receive` leaves the values that come after for others. `select` does not work there, as it needs to know at once whether a channel is ready. A channel is an argument of its own, not part of another.
+
 ## Transferring
 
-Everything is copied unless marked. `transfer` moves what it lists, for an argument, a returned value or a yielded one; the sender can no longer use it:
+Everything is copied unless marked. `transfer` moves what it lists, for an argument, a returned value, or one yielded or sent on a channel; the sender can no longer use it:
 
 ```ts
 await mixer.gain(transfer(samples, [samples.buffer]), 0.5);

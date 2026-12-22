@@ -1,4 +1,5 @@
 import { serve, transfer } from "../worker.ts";
+import type { Receiver, Sender } from "../worker.ts";
 
 // What the tests see of the functions that go on after the page stops
 // listening: each function's own record of it.
@@ -34,6 +35,24 @@ export const api = serve({
     }
   },
   uncloneable: (): unknown => () => {},
+  // Doubles each value of input into output, then closes it.
+  async pipe(input: Receiver<number>, output: Sender<number>): Promise<void> {
+    for await (const n of input) {
+      seen.push(`took ${n}`);
+      await output.send(n * 2);
+    }
+    output.close();
+  },
+  async takeOne(input: Receiver<number>, signal?: AbortSignal): Promise<number | undefined> {
+    const [value] = await input.receive(signal === undefined ? {} : { signal });
+    return value;
+  },
+  put: (output: Sender<number>, n: number): Promise<void> => output.send(n),
+  async putBuffer(output: Sender<ArrayBuffer>): Promise<number> {
+    const buffer = new ArrayBuffer(8);
+    await output.send(transfer(buffer, [buffer]));
+    return buffer.byteLength;
+  },
   untilAborted(tag: string, signal: AbortSignal): Promise<never> {
     return new Promise((_, reject) => {
       signal.addEventListener("abort", () => {

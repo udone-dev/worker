@@ -1,15 +1,25 @@
 // Calls into a web worker, with types. A worker serves an object of functions;
 // the page connects to the worker and calls them.
+import { bridge, isChannel, RemoteChannel } from "./channel.ts";
+import type { Receiver } from "./channel.ts";
 import { packError, unpackError } from "./errors.ts";
 import type { SentError } from "./errors.ts";
+import { transfersOf } from "./transfer.ts";
+
+export type { ChannelOptions, Receiver, Sender } from "./channel.ts";
+export { transfer } from "./transfer.ts";
 
 /** An object of functions, as a worker serves it. */
 export type Functions<T> = { readonly [K in keyof T]: (...args: never[]) => unknown };
 
 /** The page's side of a function: a call returns a promise, or an async iterable for an async generator. */
 export type RemoteFunction<F> = F extends (...args: infer A) => infer R
-  ? (...args: A) => Answered<R>
+  ? (...args: { [I in keyof A]: Passed<A[I]> }) => Answered<R>
   : never;
+
+// What the page passes for an argument of type A. For a channel to receive
+// from, only receive is used: the worker's end has an iterator of its own.
+type Passed<A> = A extends Receiver<unknown> ? Omit<A, typeof Symbol.asyncIterator> : A;
 
 // In brackets, a union is taken whole, and never is not every type at once.
 type Answered<R> = [R] extends [never] ? Promise<never>
@@ -37,6 +47,7 @@ type Request =
     readonly name: string;
     readonly args: readonly unknown[];
     readonly signals: readonly number[]; // where in args a signal was
+    readonly channels: readonly number[]; // where in args a channel was, its port there now
   }
   | { readonly type: "next" | "return"; readonly id: number; readonly call: number }
   | { readonly type: "abort"; readonly id: number; readonly signal: number; readonly reason: SentError };
@@ -58,22 +69,6 @@ function unwrap<M>(data: unknown): M | undefined {
   return data.protocol === protocol ? data.message as M : undefined;
 }
 
-const transfers = new WeakMap<object, readonly Transferable[]>();
-
-/**
- * Marks value, an argument, a returned value or a yielded one, to move
- * transferables rather than copy them: the sender can no longer use them.
- * Without it, everything is copied.
- */
-export function transfer<T extends object>(value: T, transferables: readonly Transferable[]): T {
-  transfers.set(value, transferables);
-  return value;
-}
-
-function transfersOf(values: readonly unknown[]): Transferable[] {
-  return values.flatMap((v) => typeof v === "object" && v !== null ? transfers.get(v) ?? [] : []);
-}
-
 // The part of a dedicated worker's global scope that serve uses.
 interface WorkerScope {
   postMessage(message: unknown, transfer: Transferable[]): void;
@@ -89,7 +84,8 @@ interface Running {
 /**
  * Serves the functions of api to the page that started this worker, and
  * returns api, for the page to take its type from. An AbortSignal the page
- * passes arrives as a signal of the worker's own that aborts with it.
+ * passes arrives as a signal of the worker's own that aborts with it, and a
+ * channel as a Receiver and Sender of its own that reach it.
  */
 export function serve<T extends Functions<T>>(api: T): T {
   // reason: the types describe a page's global scope, not a worker's.
@@ -109,7 +105,11 @@ export function serve<T extends Functions<T>>(api: T): T {
   const call = async (request: Extract<Request, { type: "call" }>): Promise<void> => {
     const { id, name } = request;
     const signals = new Map(request.signals.map((at) => [at, new AbortController()]));
-    const args = request.args.map((arg, at) => signals.get(at)?.signal ?? arg);
+    const args = request.args.map((arg, at) => {
+      // reason: connect puts the channel's port there.
+      if (request.channels.includes(at)) return new RemoteChannel(arg as MessagePort);
+      return signals.get(at)?.signal ?? arg;
+    });
     const entry: Running = { signals };
     running.set(id, entry);
     const fn: unknown = Reflect.get(api, name);
@@ -216,6 +216,7 @@ class Connection {
   #lastId = 0;
   #started = false;
   #closed: WorkerError | null = null;
+  readonly #gone = new AbortController(); // aborts when closed, for the channels
 
   constructor(worker: Worker) {
     this.#worker = worker;
@@ -242,6 +243,7 @@ class Connection {
     if (this.#closed !== null) return;
     this.#closed = error;
     this.#worker.terminate();
+    this.#gone.abort();
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const p of pending) p.reject(error);
@@ -305,10 +307,21 @@ class Connection {
   #start(id: number, name: string, args: readonly unknown[], signals: ReadonlyMap<number, AbortSignal>): Promise<Answer> {
     const aborted = [...signals.values()].find((s) => s.aborted);
     if (aborted !== undefined) return Promise.reject(aborted.reason);
+    if (this.#closed !== null) return Promise.reject(this.#closed);
+    const channels: number[] = [];
+    const ports: MessagePort[] = [];
+    const sent = args.map((arg, at) => {
+      if (signals.has(at)) return undefined;
+      if (!isChannel(arg)) return arg;
+      const port = bridge(arg, this.#gone.signal);
+      channels.push(at);
+      ports.push(port);
+      return port;
+    });
     return this.request(
-      { type: "call", id, name, args: args.map((a, at) => signals.has(at) ? undefined : a), signals: [...signals.keys()] },
+      { type: "call", id, name, args: sent, signals: [...signals.keys()], channels },
       id,
-      transfersOf(args),
+      [...transfersOf(args), ...ports],
     );
   }
 
