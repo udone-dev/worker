@@ -18,39 +18,33 @@ export class WorkerError extends Error {
   }
 }
 
-const wrapped = new WeakSet<Worker>();
-const connections = new WeakMap<object, Connection>();
+const imported = new WeakSet<Worker>();
 
 /**
- * Wraps worker, whose script exposes the functions T, in an object of them to
- * call. Wrap it once, right after new Worker(), before its script can fail
+ * Gives the functions T that worker's script exposes, to call from the page.
+ * Import it once, right after new Worker(), before its script can fail
  * unheard.
  *
  * A call rejects with what the function throws; with the signal's reason, at
  * once, when an AbortSignal among its arguments aborts; and with a WorkerError
  * when the worker does not start or is closed.
  */
-export function wrap<T extends Functions<T>>(worker: Worker): Remote<T> {
+export function importWorker<T extends Functions<T>>(worker: Worker): Remote<T> {
   // Two would each end it for the other.
-  if (wrapped.has(worker)) throw new Error("this worker is wrapped already");
-  wrapped.add(worker);
+  if (imported.has(worker)) throw new Error("this worker is imported already");
+  imported.add(worker);
   const connection = new Connection(worker);
+  const close = (): void => connection.close();
   const remote = new Proxy({}, {
     get(_, key) {
-      if (key === dispose) return () => connection.close();
+      if (key === dispose || key === "close") return close;
       // No then, which would make the object itself look like a promise.
       if (typeof key === "symbol" || key === "then") return undefined;
       return (...args: unknown[]) => connection.call(key, args);
     },
   });
-  connections.set(remote, connection);
   // reason: the proxy has whatever function T says the worker exposes.
   return remote as Remote<T>;
-}
-
-/** Terminates the worker of remote, which wrap returned. Its calls reject with a WorkerError. */
-export function close(remote: Disposable): void {
-  connections.get(remote)?.close();
 }
 
 // Where a browser has no Symbol.dispose yet, what compiled using looks for.

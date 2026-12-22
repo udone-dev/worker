@@ -6,7 +6,7 @@ import type { Request, Response, Setup } from "./protocol.ts";
 import { takeTransfers } from "./transfer.ts";
 import type { Functions } from "./types.ts";
 
-// The part of a dedicated worker's global scope that expose uses.
+// The part of a dedicated worker's global scope that exposeWorker uses.
 interface WorkerScope {
   postMessage(message: Setup): void;
   addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
@@ -15,15 +15,17 @@ interface WorkerScope {
 let exposed = false;
 
 /**
- * Makes functions callable from the page that started this worker, and
- * returns them, for the page to take their types from. A worker calls it once.
+ * Makes functions, an object or a module of them, callable from the page that
+ * started this worker, and returns them, for the page to take their types
+ * from. A worker calls it once. None is named close, which ends the worker.
  *
  * An AbortSignal the page passes arrives as a signal of the worker's own that
  * aborts with it, and a channel as a Receiver and Sender of its own that reach
  * it while the call runs.
  */
-export function expose<T extends Functions<T>>(functions: T): T {
+export function exposeWorker<T extends Functions<T>>(functions: T): T {
   if (exposed) throw new Error("this worker has exposed its functions already");
+  if ("close" in functions) throw new TypeError("a worker cannot expose a function named close: the page's close() ends the worker");
   exposed = true;
   // reason: the types describe a page's global scope, not a worker's.
   const scope = globalThis as unknown as WorkerScope;
@@ -91,7 +93,7 @@ class Calls {
     const channels: RemoteChannel[] = [];
     const args = request.args.map((arg, at) => {
       if (!request.channels.includes(at)) return signals.get(at)?.signal ?? arg;
-      // reason: wrap puts the channel's port there.
+      // reason: importWorker puts the channel's port there.
       const channel = new RemoteChannel(arg as MessagePort);
       channels.push(channel);
       return channel;

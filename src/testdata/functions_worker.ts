@@ -1,4 +1,4 @@
-import { expose, transfer } from "../worker.ts";
+import { exposeWorker, transfer } from "../worker.ts";
 import type { Receiver, Sender } from "../worker.ts";
 
 // What the tests see of the functions that go on after the page stops
@@ -11,7 +11,7 @@ addEventListener("unhandledrejection", (event) => {
   seen.push(`unhandled: ${event.reason}`);
 });
 
-const functions = expose({
+const functions = exposeWorker({
   add: (a: number, b: number): number => a + b,
   addLater: async (a: number, b: number): Promise<number> => {
     await new Promise((resolve) => setTimeout(resolve, 3_000));
@@ -137,7 +137,7 @@ const functions = expose({
     }
   },
   exposeAgain(): void {
-    expose({});
+    exposeWorker({});
   },
   async *failAfter(n: number): AsyncGenerator<number> {
     for (let i = 1; i <= n; i++) yield i;

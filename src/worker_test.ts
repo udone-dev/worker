@@ -1,16 +1,17 @@
 import { test } from "udone:test";
-import { assert, assertEquals, assertInstanceOf, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertInstanceOf, assertMatch, assertRejects, assertThrows } from "@std/assert";
 import { Channel } from "@okdaichi/golikejs";
 import * as synctest from "github.com/udone-dev/synctest";
 
-import { close, expose, transfer, WorkerError, wrap } from "./worker.ts";
+import { exposeWorker, importWorker, transfer, WorkerError } from "./worker.ts";
 import type { Remote, Sender } from "./worker.ts";
 import type { Tested } from "./testdata/functions_worker.ts";
+import type * as Mixer from "./testdata/mixer.ts";
 import type { SlowStart } from "./testdata/slow_start_worker.ts";
 import type { Throwing } from "./testdata/throwing_worker.ts";
 
 function start() {
-  return wrap<Tested>(new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" }));
+  return importWorker<Tested>(new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" }));
 }
 
 // caught is what promise rejects with.
@@ -59,14 +60,16 @@ export function typeErrors(
   // @ts-expect-error the worker could send what the channel does not take
   const wide: Sender<number | string> = new Channel<number>();
   // @ts-expect-error a method of a promise would make the object look like one
-  expose({ then: () => 1 });
+  exposeWorker({ then: () => 1 });
+  // @ts-expect-error close is the page's, to end the worker
+  exposeWorker({ close: () => {} });
   // @ts-expect-error a function cannot be sent
   callsBack(() => {});
   void [n, never, parsed, later, wide];
 }
 
 test("a script that does not load rejects the calls in flight and later ones", async () => {
-  using worker = wrap<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
+  using worker = importWorker<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
 
   const error = await assertRejects(() => worker.add(1, 1), WorkerError);
   await assertRejects(() => worker.add(1, 1), WorkerError, "did not load");
@@ -75,7 +78,7 @@ test("a script that does not load rejects the calls in flight and later ones", a
 });
 
 test("a script that throws at its top level rejects calls with its message", async () => {
-  using worker = wrap<Throwing>(
+  using worker = importWorker<Throwing>(
     new Worker(new URL("./testdata/throwing_worker.ts", import.meta.url), { type: "module" }),
   );
 
@@ -85,7 +88,7 @@ test("a script that throws at its top level rejects calls with its message", asy
 });
 
 test("a script that does not load rejects the reading of a generator", async () => {
-  using worker = wrap<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
+  using worker = importWorker<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
 
   const read = async (): Promise<void> => {
     for await (const _ of worker.count("gone", 1));
@@ -161,7 +164,7 @@ test("a result that cannot be cloned rejects the call", async () => {
 
 test("an uncaught error once the worker answers leaves it answering", async () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using worker = wrap<Tested>(raw);
+  using worker = importWorker<Tested>(raw);
   const reported = new Promise<string>((resolve) => {
     raw.addEventListener("error", (event) => {
       event.preventDefault(); // or the page reports it, which fails the test
@@ -299,7 +302,7 @@ test("a generator outlives an async function that returns it", async () => {
 
 test("the app's own messages on the worker are left alone", async () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using worker = wrap<Tested>(raw);
+  using worker = importWorker<Tested>(raw);
 
   raw.postMessage({ type: "call", id: 1, name: "fail", args: ["range"], signals: [] });
   raw.postMessage(null);
@@ -434,27 +437,52 @@ test("a channel waits on synctest's clock", async (t) => {
 });
 
 test("calls made while the script awaits at its top level are answered", async () => {
-  using worker = wrap<SlowStart>(
+  using worker = importWorker<SlowStart>(
     new Worker(new URL("./testdata/slow_start_worker.ts", import.meta.url), { type: "module" }),
   );
 
   assertEquals(await Promise.all([worker.add(1, 2), worker.add(3, 4)]), [3, 7]);
 });
 
-test("a worker is wrapped once", () => {
+test("a worker is imported once", () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using _ = wrap<Tested>(raw);
+  using _ = importWorker<Tested>(raw);
 
-  assertThrows(() => wrap<Tested>(raw), Error, "wrapped already");
+  assertThrows(() => importWorker<Tested>(raw), Error, "imported already");
 });
 
-test("a worker wrapped after it has started answers", async () => {
+test("a worker imported after it has started answers", async () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
   await new Promise((resolve) => raw.addEventListener("message", resolve, { once: true })); // it has exposed
 
-  using late = wrap<Tested>(raw);
+  using late = importWorker<Tested>(raw);
 
   assertEquals(await late.add(2, 2), 4);
+});
+
+test("a worker exposes a module", async () => {
+  using mixer = importWorker<typeof Mixer>(
+    new Worker(new URL("./testdata/mixer_worker.ts", import.meta.url), { type: "module" }),
+  );
+
+  const mixed: Float32Array = await mixer.mix(new Float32Array([1, 2]), new Float32Array([3, 4]));
+  const steps: number[] = [];
+  for await (const step of mixer.ramp(2)) steps.push(step);
+
+  assertEquals([...mixed], [4, 6]);
+  assertEquals(steps, [0.5, 1]);
+});
+
+test("a worker that exposes a function named close does not start, and says why", async () => {
+  using worker = importWorker<{ other(): void }>(
+    new Worker(new URL("./testdata/close_worker.ts", import.meta.url), { type: "module" }),
+  );
+
+  const error = await caught(worker.other());
+
+  assertInstanceOf(error, WorkerError);
+  assertEquals(error.reason, "failed");
+  assertMatch(error.message, /cannot expose a function named close/);
 });
 
 test("a worker exposes its functions once", async () => {
@@ -469,7 +497,7 @@ test("close terminates the worker, and says that it did", async () => {
   const worker = start();
   const pending = caught(worker.untilAborted("closed", new AbortController().signal));
 
-  close(worker);
+  worker.close();
 
   const error = await pending;
   assertInstanceOf(error, WorkerError);
@@ -521,7 +549,7 @@ test("closing the worker inside a loop lets the loop be left", async () => {
   const worker = start();
 
   for await (const _ of worker.count("closed", 3)) {
-    close(worker);
+    worker.close();
     break;
   }
 });
@@ -540,7 +568,7 @@ test("a generator nobody reads is no uncaught error when it is stopped", async (
   worker.count("aborted", 1, stop.signal);
   stop.abort();
   worker.count("closed", 1);
-  close(worker);
+  worker.close();
   await new Promise((resolve) => setTimeout(resolve, 50));
 
   removeEventListener("unhandledrejection", listen, { capture: true });
@@ -554,14 +582,14 @@ test("closing the worker while a loop is being left lets it be left", async () =
   })();
   while ((await worker.seen()).length === 0);
 
-  close(worker);
+  worker.close();
 
   await left;
 });
 
 test("work that ends as it should is no uncaught error in the worker", async () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using worker = wrap<Tested>(raw);
+  using worker = importWorker<Tested>(raw);
   const uncaught: string[] = [];
   raw.addEventListener("error", (event) => {
     event.preventDefault();

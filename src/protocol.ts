@@ -6,7 +6,7 @@ const mark = "github.com/udone-dev/worker";
 
 /**
  * What crosses on the worker itself, only to set a connection up: the worker
- * says exposed once it can be called, and again to hello, for a page that wraps
+ * says exposed once it can be called, and again to hello, for a page that imports
  * it later, and the page
  * answers with a port of its own for the calls. Until then they wait in the
  * port: a message to a worker that has no listener yet, as while its script
