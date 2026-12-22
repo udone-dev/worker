@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # The package in a small app, with udone built from its main: type-checked by
-  # udone check and run in a browser by udone test.
+  # udone, built from its main, checks the package and runs its tests in a
+  # browser. It needs a page for both, so it gets a copy of the package with one.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -49,17 +49,14 @@ jobs:
           echo "UDONE_WASM=$PWD/target/wasm32-wasip1/release/udone-solid.wasm" >> "$GITHUB_ENV"
           echo "UDONELS=$RUNNER_TEMP/bin/udonels" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Make the app
+      - name: Copy the package, with a page
         run: |
-          mkdir -p "$RUNNER_TEMP/app/src"
-          cp -r worker/src "$RUNNER_TEMP/app/src/worker"
+          cp -r worker "$RUNNER_TEMP/app"
           cd "$RUNNER_TEMP/app"
-          jq '{private: true, devDependencies}' "$GITHUB_WORKSPACE/worker/package.json" > package.json
-          echo '<!doctype html><html><head><!-- importmap --></head><body><script type="module" src="/src/main.ts"></script></body></html>' > index.html
-          echo 'import "./worker/worker.ts";' > src/main.ts
+          echo '<!doctype html><html><head><!-- importmap --></head><body><script type="module" src="/src/worker.ts"></script></body></html>' > index.html
           # synctest is ours, so a release of it is taken at once.
           udone tidy -min-age 0
-      - name: Type-check
+      - name: Check the package and its types
         working-directory: ${{ runner.temp }}/app
         run: udone check
       - name: Test
