@@ -1,0 +1,12 @@
+{
+  "name": "github.com/udone-dev/worker",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/worker.ts"
+  },
+  "devDependencies": {
+    "@std/assert": "jsr:^1.0.0",
+    "github.com/udone-dev/synctest": "git:^0.4.1"
+  }
+}

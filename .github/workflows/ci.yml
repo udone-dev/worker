@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # The package in a small app, with udone built from its main: type-checked by
+  # udone check and run in a browser by udone test.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: worker
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: udone-dev/udone
+          ref: main
+          path: udone
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: udone/go.mod
+          cache-dependency-path: udone/go.sum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            udone/target
+          key: cargo-${{ runner.os }}-1.100-${{ hashFiles('udone/Cargo.lock') }}
+      - name: Build udone
+        working-directory: udone
+        run: |
+          rustup toolchain install 1.100 --profile minimal --target wasm32-wasip1
+          cargo +1.100 build --locked --release --target wasm32-wasip1
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/" ./cmd/udone ./cmd/udonels
+          echo "UDONE_WASM=$PWD/target/wasm32-wasip1/release/udone-solid.wasm" >> "$GITHUB_ENV"
+          echo "UDONELS=$RUNNER_TEMP/bin/udonels" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Make the app
+        run: |
+          mkdir -p "$RUNNER_TEMP/app/src"
+          cp -r worker/src "$RUNNER_TEMP/app/src/worker"
+          cd "$RUNNER_TEMP/app"
+          jq '{private: true, devDependencies}' "$GITHUB_WORKSPACE/worker/package.json" > package.json
+          echo '<!doctype html><html><head><!-- importmap --></head><body><script type="module" src="/src/main.ts"></script></body></html>' > index.html
+          echo 'import "./worker/worker.ts";' > src/main.ts
+          # synctest is ours, so a release of it is taken at once.
+          udone tidy -min-age 0
+      - name: Type-check
+        working-directory: ${{ runner.temp }}/app
+        run: udone check
+      - name: Test
+        working-directory: ${{ runner.temp }}/app
+        run: udone test -v
