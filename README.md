@@ -52,9 +52,9 @@ In an app built with [udone](https://udone.dev), later than 0.6.1:
 
 ## Errors
 
-A call rejects with what the function throws. An error of JavaScript's own, WebAssembly's or a `DOMException` keeps its class, and every error its name, message, cause and the worker's stack. An error of the app's own class arrives as an `Error` with its name.
+A call rejects with what the function throws. A `RangeError`, `TypeError` and the like, an `AggregateError`, WebAssembly's errors and a `DOMException` keep their class, and every error its name, message, cause and the worker's stack. An error of another class, such as the app's own, arrives as an `Error` with its name.
 
-A worker that does not start, because its script does not load or throws at its top level, rejects its calls with a `WorkerError` whose `reason` is `"failed"`. Call `wrap` right after `new Worker()`, so that it hears of the failure. The script may `await` before it calls `expose`: calls wait for it.
+A worker that does not start, because its script does not load or something throws before it calls `expose`, rejects its calls with a `WorkerError` whose `reason` is `"failed"`. Call `wrap` once, right after `new Worker()`, so that it hears of the failure. The script may `await` before it calls `expose`: calls wait for it.
 
 ## Closing
 
@@ -110,18 +110,21 @@ import { Channel } from "@okdaichi/golikejs";
 
 const input = new Channel<Float32Array>();
 const output = new Channel<Float32Array>(8);
-const done = gain.run(input, output).finally(() => output.close());
+const done = gain.run(input, output).finally(() => {
+  input.close();
+  output.close();
+});
 ```
 
 The channel stays on the page, and the worker asks for each value, so a `send` waits as it does beside the channel: until the value is received, or there is room for it. A slow worker holds its sender back rather than piling up messages. Each value is a round trip between the threads: send frames, not samples.
 
-The worker has a channel while the call runs. When the call returns, throws or aborts, its `receive`s end and take nothing more. As in Go, nobody closes a channel for you: whoever reads `output` waits if the worker fails, so close it when the call ends, as above.
+The worker has a channel while the call runs. Once the call returns, throws or aborts, its `receive`s reject, and take nothing more. As in Go, nobody closes a channel for you: if the call ends early, whoever reads `output` or sends to `input` waits, so close both when it ends, as above.
 
 In the worker, `receive` and `send` take a `signal`. golikejs's `select` does not work there, as it needs to know at once whether a channel is ready.
 
 ## Transferring
 
-Everything is copied unless marked. `transfer` moves what it lists, for an argument, a returned value, or one yielded or sent on a channel; the sender can no longer use it:
+Everything is copied unless marked. `transfer` moves what it lists, for an argument, a returned value, or one yielded or sent on a channel; the sender can no longer use it. A mark is for the next send alone:
 
 ```ts
 await mixer.gain(transfer(samples, [samples.buffer]), 0.5);

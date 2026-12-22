@@ -1,5 +1,5 @@
 import { test } from "udone:test";
-import { assert, assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertInstanceOf, assertRejects, assertThrows } from "@std/assert";
 import { Channel } from "@okdaichi/golikejs";
 import * as synctest from "github.com/udone-dev/synctest";
 
@@ -55,13 +55,14 @@ export function typeErrors(
   const never: string = worker.fail("range");
   // A function of any answers any, not an iterable.
   const parsed: Promise<{ a: number }> = worker.parse("{}");
+  const later: Promise<{ a: number }> = worker.parseLater("{}");
   // @ts-expect-error the worker could send what the channel does not take
   const wide: Sender<number | string> = new Channel<number>();
   // @ts-expect-error a method of a promise would make the object look like one
   expose({ then: () => 1 });
   // @ts-expect-error a function cannot be sent
   callsBack(() => {});
-  void [n, never, parsed, wide];
+  void [n, never, parsed, later, wide];
 }
 
 test("a script that does not load rejects the calls in flight and later ones", async () => {
@@ -440,18 +441,16 @@ test("calls made while the script awaits at its top level are answered", async (
   assertEquals(await Promise.all([worker.add(1, 2), worker.add(3, 4)]), [3, 7]);
 });
 
-test("two wrappers of one worker each get their own answers", async () => {
+test("a worker is wrapped once", () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using first = wrap<Tested>(raw);
-  using second = wrap<Tested>(raw);
+  using _ = wrap<Tested>(raw);
 
-  assertEquals(await Promise.all([first.add(1, 1), second.add(10, 10)]), [2, 20]);
+  assertThrows(() => wrap<Tested>(raw), Error, "wrapped already");
 });
 
 test("a worker wrapped after it has started answers", async () => {
   const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
-  using first = wrap<Tested>(raw);
-  await first.add(1, 1);
+  await new Promise((resolve) => raw.addEventListener("message", resolve, { once: true })); // it has exposed
 
   using late = wrap<Tested>(raw);
 
@@ -548,6 +547,47 @@ test("a generator nobody reads is no uncaught error when it is stopped", async (
   assertEquals(uncaught, []);
 });
 
+test("closing the worker while a loop is being left lets it be left", async () => {
+  const worker = start();
+  const left = (async (): Promise<void> => {
+    for await (const _ of worker.cleansUp(new AbortController().signal)) break;
+  })();
+  while ((await worker.seen()).length === 0);
+
+  close(worker);
+
+  await left;
+});
+
+test("work that ends as it should is no uncaught error in the worker", async () => {
+  const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
+  using worker = wrap<Tested>(raw);
+  const uncaught: string[] = [];
+  raw.addEventListener("error", (event) => {
+    event.preventDefault();
+    uncaught.push(event.message);
+  });
+  const stop = new AbortController();
+
+  await worker.putAndClose(new Channel<number>(1), 1); // does not await its send
+  for await (const _ of worker.saysBye(new Channel<string>(), stop.signal)) {
+    stop.abort();
+    break;
+  }
+  for (let i = 0; i < 3; i++) await worker.add(0, 0);
+
+  assertEquals([uncaught, await worker.seen()], [[], []]);
+});
+
+test("an app's error by the name of a built-in one is no such error", async () => {
+  using worker = start();
+
+  const error = await caught(worker.fail("own runtime"));
+
+  assertInstanceOf(error, Error);
+  assertEquals([error.name, error instanceof WebAssembly.RuntimeError], ["RuntimeError", false]);
+});
+
 test("a generator behind a promise is read as one", async () => {
   using worker = start();
   const read: number[] = [];
@@ -616,8 +656,8 @@ test("a call that returned takes no more from its channel", async () => {
   using worker = start();
   const input = new Channel<number>();
   await worker.leaveReceiving(input);
-  await worker.add(0, 0);
 
+  // At once, before the worker can let go of the channel itself.
   const own = input.receive();
   await input.send(2);
 

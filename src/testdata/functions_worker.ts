@@ -5,6 +5,12 @@ import type { Receiver, Sender } from "../worker.ts";
 // listening: each function's own record of it.
 const seen: string[] = [];
 
+// The page's Worker hears of uncaught errors, but not of these.
+addEventListener("unhandledrejection", (event) => {
+  event.preventDefault();
+  seen.push(`unhandled: ${event.reason}`);
+});
+
 const functions = expose({
   add: (a: number, b: number): number => a + b,
   addLater: async (a: number, b: number): Promise<number> => {
@@ -20,7 +26,7 @@ const functions = expose({
     setTimeout(() => seen.push(`left ${out.byteLength}`), 0);
     return out;
   },
-  fail(kind: "range" | "dom" | "custom" | "cause" | "string" | "aggregate" | "wasm" | "odd name" | "odd value"): never {
+  fail(kind: "range" | "dom" | "custom" | "cause" | "string" | "aggregate" | "wasm" | "odd name" | "odd value" | "own runtime"): never {
     switch (kind) {
       case "range":
         throw new RangeError("out of range");
@@ -36,6 +42,8 @@ const functions = expose({
         throw new AggregateError([new RangeError("first"), "second"], "all failed");
       case "wasm":
         throw new WebAssembly.RuntimeError("unreachable");
+      case "own runtime":
+        throw Object.assign(new Error("ours, not WebAssembly's"), { name: "RuntimeError" });
       case "odd name":
         throw Object.assign(new Error("named by a symbol"), { name: Symbol("odd") });
       case "odd value":
@@ -119,6 +127,15 @@ const functions = expose({
   lengths: (a: Uint8Array, b: Uint8Array): number => a.length + b.length,
   portReceived: (port: MessagePort): boolean => port instanceof MessagePort,
   parse: (json: string) => JSON.parse(json),
+  parseLater: async (json: string) => JSON.parse(json),
+  // Sends in a finally block, which an abort makes fail.
+  async *saysBye(output: Sender<string>, _signal: AbortSignal): AsyncGenerator<number> {
+    try {
+      yield 1;
+    } finally {
+      await output.send("bye");
+    }
+  },
   exposeAgain(): void {
     expose({});
   },

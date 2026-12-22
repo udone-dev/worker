@@ -18,17 +18,22 @@ export class WorkerError extends Error {
   }
 }
 
+const wrapped = new WeakSet<Worker>();
 const connections = new WeakMap<object, Connection>();
 
 /**
  * Wraps worker, whose script exposes the functions T, in an object of them to
- * call. Wrap it right after new Worker(), before its script can fail unheard.
+ * call. Wrap it once, right after new Worker(), before its script can fail
+ * unheard.
  *
  * A call rejects with what the function throws; with the signal's reason, at
  * once, when an AbortSignal among its arguments aborts; and with a WorkerError
  * when the worker does not start or is closed.
  */
 export function wrap<T extends Functions<T>>(worker: Worker): Remote<T> {
+  // Two would each end it for the other.
+  if (wrapped.has(worker)) throw new Error("this worker is wrapped already");
+  wrapped.add(worker);
   const connection = new Connection(worker);
   const remote = new Proxy({}, {
     get(_, key) {
@@ -64,6 +69,7 @@ interface Call {
   readonly stream: RemoteGenerator;
   /** Takes the call's rejection as handled: the page itself made it fail. */
   readonly quiet: () => void;
+  readonly end: () => void;
 }
 
 class Connection {
@@ -121,9 +127,10 @@ class Connection {
     this.#worker.terminate();
     this.#port.close();
     for (const bridge of [...this.#bridges]) bridge.close();
-    const pending = [...this.#pending.values()];
+    const pending = [...this.#pending];
     this.#pending.clear();
-    for (const p of pending) p.reject(error);
+    for (const [id, p] of pending) settle(id, p, error);
+    for (const call of [...this.#calls.values()]) call.end();
   }
 
   #receive(response: Response): void {
@@ -165,11 +172,12 @@ class Connection {
       if (arg instanceof AbortSignal) signals.set(at, arg);
     });
     const over = new AbortController(); // removes the listeners below
+    const bridges: ChannelBridge[] = [];
     const end = (): void => {
       over.abort();
       this.#calls.delete(id);
+      for (const bridge of bridges) bridge.finish();
     };
-    const bridges: ChannelBridge[] = [];
     const answer = this.#start(id, name, args, signals, bridges);
     const stream = new RemoteGenerator(this, id, answer, end);
     const result = answer.then((a) => {
@@ -179,7 +187,7 @@ class Connection {
     });
     answer.catch(end);
     const quiet = (): void => void result.catch(() => {}); // reason: see Call
-    this.#calls.set(id, { bridges, stream, quiet });
+    this.#calls.set(id, { bridges, stream, quiet, end });
     for (const [at, signal] of signals) {
       if (signal.aborted) quiet();
       signal.addEventListener("abort", () => this.#abort(id, at, signal.reason), { signal: over.signal });
@@ -227,13 +235,18 @@ class Connection {
     if (waiting.length === 0) call.stream.fail(reason);
     for (const [request, p] of waiting) {
       this.#pending.delete(request);
-      // Who left the loop is not told of an abort: it only ends the wait.
-      if (p.type === "return") p.resolve({ type: "done", id: request });
-      else p.reject(reason);
+      settle(request, p, reason);
     }
     for (const bridge of call.bridges) bridge.abort(reason);
     this.#port.postMessage({ type: "abort", id, signal: at, reason: packError(reason) } satisfies Request);
   }
+}
+
+// settle ends the wait of p, which will have no answer. Who has left a loop
+// waits only for its generator to clean up, and is not told why it did not.
+function settle(id: number, p: Pending, reason: unknown): void {
+  if (p.type === "return") p.resolve({ type: "done", id });
+  else p.reject(reason);
 }
 
 const ended: IteratorReturnResult<undefined> = { done: true, value: undefined };

@@ -37,7 +37,8 @@ type Request =
 type Response =
   | { readonly type: "received"; readonly id: number; readonly value: unknown; readonly ok: boolean }
   | { readonly type: "sent"; readonly id: number }
-  | { readonly type: "error"; readonly id: number; readonly error: SentError };
+  | { readonly type: "error"; readonly id: number; readonly error: SentError }
+  | { readonly type: "unreadable" }; // what the worker asked, so nobody knows which
 
 /** Reports whether value is a channel, or an end of one. It holds functions, so it could not be cloned otherwise. */
 export function isChannel(value: unknown): value is Channel {
@@ -60,6 +61,7 @@ export class ChannelBridge {
   readonly #running = new Map<number, Running>();
   readonly #released: () => void;
   #aborted: { readonly reason: unknown } | null = null;
+  #over = false;
 
   /** Calls released once the worker is done with the channel. */
   constructor(channel: Channel, released: () => void) {
@@ -69,12 +71,19 @@ export class ChannelBridge {
     this.#port = port1;
     this.remote = port2;
     port1.onmessage = (event: MessageEvent<Request>) => this.#receive(event.data);
+    port1.onmessageerror = () => this.#reply({ type: "unreadable" });
   }
 
   /** Fails what the worker has asked, and all it will ask, with reason: its call aborted. */
   abort(reason: unknown): void {
     this.#aborted ??= { reason };
     for (const { stop } of this.#running.values()) stop.abort(reason);
+  }
+
+  /** Lets the worker receive no more: its call is over. What it sent last still goes. */
+  finish(): void {
+    this.#over = true;
+    for (const { type, stop } of this.#running.values()) if (type === "receive") stop.abort(over());
   }
 
   /** Ends it, when the worker is gone. */
@@ -98,8 +107,7 @@ export class ChannelBridge {
         this.#running.get(request.id)?.stop.abort();
         return;
       case "release":
-        // A value on its way out still goes; none more comes in.
-        for (const { type, stop } of this.#running.values()) if (type === "receive") stop.abort();
+        this.finish();
         this.#end();
         return;
       default: {
@@ -121,6 +129,7 @@ export class ChannelBridge {
       await this.#channel.send(request.value, { signal });
       return this.#reply({ type: "sent", id });
     }
+    if (this.#over) throw over();
     if (this.#channel.receive === undefined) throw new TypeError("the channel has no receive");
     const [value, ok] = await this.#channel.receive({ signal });
     this.#reply({ type: "received", id, value, ok }, value);
@@ -132,6 +141,7 @@ export class ChannelBridge {
 }
 
 interface Pending {
+  readonly type: "receive" | "send";
   readonly resolve: (response: Response) => void;
   readonly reject: (reason: unknown) => void;
   readonly signal: AbortSignal | undefined;
@@ -148,12 +158,19 @@ export class RemoteChannel implements Receiver<unknown>, Sender<unknown> {
     this.#port = port;
     port.onmessage = (event: MessageEvent<Response>) => {
       const response = event.data;
+      if (response.type === "unreadable") return this.#unreadable();
       const pending = this.#pending.get(response.id);
       if (pending === undefined) return;
       this.#pending.delete(response.id);
       if (response.type !== "error") return pending.resolve(response);
       pending.reject(pending.signal?.aborted ? pending.signal.reason : unpackError(response.error));
     };
+    port.onmessageerror = () => this.#unreadable();
+  }
+
+  #unreadable(): void {
+    for (const { reject } of this.#pending.values()) reject(new DOMException("a value could not be read", "DataCloneError"));
+    this.#pending.clear();
   }
 
   readonly receive = async (options: ChannelOptions = {}): Promise<[unknown, true] | [undefined, false]> => {
@@ -176,7 +193,8 @@ export class RemoteChannel implements Receiver<unknown>, Sender<unknown> {
     // On the channel's own port, so after all that was sent on it.
     this.#port.postMessage({ type: "release" } satisfies Request);
     this.#port.close();
-    for (const { reject } of this.#pending.values()) reject(over());
+    // A send may still arrive, which nobody here will hear of: it is no error.
+    for (const { type, reject } of this.#pending.values()) if (type === "receive") reject(over());
     this.#pending.clear();
   }
 
@@ -188,7 +206,7 @@ export class RemoteChannel implements Receiver<unknown>, Sender<unknown> {
     }
   }
 
-  async #ask(request: Extract<Request, { readonly id: number }>, { signal }: ChannelOptions, value?: unknown): Promise<Response> {
+  async #ask(request: Extract<Request, { type: "receive" | "send" }>, { signal }: ChannelOptions, value?: unknown): Promise<Response> {
     signal?.throwIfAborted();
     if (this.#released) throw over();
     const { id } = request;
@@ -199,7 +217,7 @@ export class RemoteChannel implements Receiver<unknown>, Sender<unknown> {
     try {
       return await new Promise((resolve, reject) => {
         this.#port.postMessage(request, takeTransfers([value]));
-        this.#pending.set(id, { resolve, reject, signal });
+        this.#pending.set(id, { type: request.type, resolve, reject, signal });
       });
     } finally {
       signal?.removeEventListener("abort", cancel);

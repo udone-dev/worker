@@ -6,7 +6,8 @@
 export type SentError = SentErrorParts | { readonly kind: "value"; readonly value: unknown };
 
 interface SentErrorParts {
-  readonly kind: "error" | "dom";
+  readonly kind: "error" | "dom" | "aggregate";
+  readonly type: number; // where in classes its class is, or -1
   readonly name: string;
   readonly message: string;
   readonly stack: string | undefined;
@@ -14,17 +15,18 @@ interface SentErrorParts {
   readonly errors: readonly SentError[] | undefined; // an AggregateError's
 }
 
-const classes: ReadonlyMap<string, new (message: string) => Error> = new Map<string, new (message: string) => Error>([
-  ["EvalError", EvalError],
-  ["RangeError", RangeError],
-  ["ReferenceError", ReferenceError],
-  ["SyntaxError", SyntaxError],
-  ["TypeError", TypeError],
-  ["URIError", URIError],
-  ["CompileError", WebAssembly.CompileError],
-  ["LinkError", WebAssembly.LinkError],
-  ["RuntimeError", WebAssembly.RuntimeError],
-]);
+const classes: readonly (new (message: string) => Error)[] = [
+  EvalError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  TypeError,
+  URIError,
+  // A browser may have it turned off.
+  ...(typeof WebAssembly === "undefined"
+    ? []
+    : [WebAssembly.CompileError, WebAssembly.LinkError, WebAssembly.RuntimeError]),
+];
 
 /** Takes a thrown value apart for sending. Whatever was thrown, the result can be sent. */
 export function packError(thrown: unknown): SentError {
@@ -40,7 +42,9 @@ function pack(thrown: unknown, seen: ReadonlySet<unknown>): SentError {
   const { cause } = thrown;
   const inner: unknown[] | undefined = thrown instanceof AggregateError ? thrown.errors : undefined;
   return {
-    kind: thrown instanceof DOMException ? "dom" : "error",
+    kind: thrown instanceof DOMException ? "dom" : inner === undefined ? "error" : "aggregate",
+    // By its class, not its name: an app may have a RuntimeError of its own.
+    type: classes.findIndex((c) => thrown instanceof c),
     name: text(thrown.name),
     message: text(thrown.message),
     stack: thrown.stack === undefined ? undefined : text(thrown.stack),
@@ -81,8 +85,8 @@ export function unpackError(sent: SentError): unknown {
   return error;
 }
 
-function make(sent: SentErrorParts): Error {
-  if (sent.kind === "dom") return new DOMException(sent.message, sent.name);
-  if (sent.errors !== undefined) return new AggregateError(sent.errors.map(unpackError), sent.message);
-  return new (classes.get(sent.name) ?? Error)(sent.message);
+function make({ kind, type, name, message, errors = [] }: SentErrorParts): Error {
+  if (kind === "dom") return new DOMException(message, name);
+  if (kind === "aggregate") return new AggregateError(errors.map(unpackError), message);
+  return new (classes[type] ?? Error)(message);
 }

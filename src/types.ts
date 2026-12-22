@@ -21,7 +21,7 @@ type Passed<A> = A extends Receiver<unknown> ? Omit<A, typeof Symbol.asyncIterat
 // any and never are each of every type at once, so they come first. In
 // brackets, a union is taken whole.
 // deno-lint-ignore no-explicit-any -- a function of any answers any
-type Answered<R> = 0 extends 1 & R ? Promise<any>
+type Answered<R> = 0 extends 1 & Awaited<R> ? Promise<any>
   : [R] extends [never] ? Promise<never>
   : [Awaited<R>] extends [never] ? Promise<never>
   : [Awaited<R>] extends [AsyncGenerator<infer T, unknown, unknown>] ? AsyncIterable<T>

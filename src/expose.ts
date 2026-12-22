@@ -130,11 +130,12 @@ class Calls {
   }
 
   // stop ends a call whose answer nobody waits for. What a finally block then
-  // throws is the worker's own.
+  // throws is the worker's own, but for the abort, which it may meet too.
   #stop(call: number): void {
-    const generator = this.#running.get(call)?.generator;
-    const returned = async (): Promise<unknown> => await generator?.return?.();
-    returned().catch(reportError).finally(() => this.#end(call));
+    const running = this.#running.get(call);
+    const aborted = [...running?.signals.values() ?? []].some((s) => s.signal.aborted);
+    const returned = async (): Promise<unknown> => await running?.generator?.return?.();
+    returned().catch(aborted ? () => {} : reportError).finally(() => this.#end(call));
   }
 
   #end(call: number): void {
