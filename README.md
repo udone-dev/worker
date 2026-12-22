@@ -28,6 +28,26 @@ const out = await mixer.mix(new Float32Array([1, 2]), new Float32Array([3, 4]));
 
 `import type` is erased, so the page does not load the worker's code. The module exports functions alone, and can be tested without a worker. `new Worker(new URL(…))` stays in the app, where bundlers look for it.
 
+A small worker can be one file. It exposes an object, and exports its type for the page:
+
+```ts
+// src/mixer.worker.ts
+const mixer = exposeWorker({
+  mix(a: Float32Array, b: Float32Array): Float32Array {
+    return a.map((x, i) => x + b[i]);
+  },
+});
+
+export type Mixer = typeof mixer;
+```
+
+```ts
+// src/main.ts
+import type { Mixer } from "./mixer.worker.ts";
+
+const mixer = importWorker<Mixer>(new Worker(new URL("./mixer.worker.ts", import.meta.url), { type: "module" }));
+```
+
 ## What it does
 
 The browser runs the worker and carries the messages, with `Worker` and `postMessage`. A message has no answer of its own, so by hand you number each one, keep a table of who waits for which, and send errors back in some form. That is what this does. A call is a message to the worker, and what the function returns is a message back.
