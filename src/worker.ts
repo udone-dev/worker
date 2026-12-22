@@ -8,8 +8,13 @@ export type Functions<T> = { readonly [K in keyof T]: (...args: never[]) => unkn
 
 /** The page's side of a function: a call returns a promise, or an async iterable for an async generator. */
 export type RemoteFunction<F> = F extends (...args: infer A) => infer R
-  ? (...args: A) => R extends AsyncGenerator<infer T, unknown, unknown> ? AsyncIterable<T> : Promise<Awaited<R>>
+  ? (...args: A) => Answered<R>
   : never;
+
+// In brackets, a union is taken whole, and never is not every type at once.
+type Answered<R> = [R] extends [never] ? Promise<never>
+  : [R] extends [AsyncGenerator<infer T, unknown, unknown>] ? AsyncIterable<T>
+  : Promise<Awaited<R>>;
 
 /** The page's side of what a worker serves. Disposing of it terminates the worker. */
 export type Remote<T> = { readonly [K in keyof T]: RemoteFunction<T[K]> } & Disposable;

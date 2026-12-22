@@ -43,7 +43,9 @@ export function typeErrors(worker: ReturnType<typeof start>): void {
   worker.add(2, 3, new AbortController().signal);
   // @ts-expect-error a generator's call is read, not awaited for a number
   const n: Promise<number> = worker.count("types", 1);
-  void n;
+  // @ts-expect-error a promise, though the function never returns
+  const never: string = worker.fail("range");
+  void [n, never];
 }
 
 test("a script that does not load rejects the calls in flight and later ones", async () => {
