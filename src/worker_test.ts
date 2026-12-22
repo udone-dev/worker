@@ -3,12 +3,14 @@ import { assert, assertEquals, assertInstanceOf, assertRejects } from "@std/asse
 import { Channel } from "@okdaichi/golikejs";
 import * as synctest from "github.com/udone-dev/synctest";
 
-import { connect, transfer, WorkerError } from "./worker.ts";
-import type { api } from "./testdata/api_worker.ts";
-import type { api as throwing } from "./testdata/throwing_worker.ts";
+import { close, expose, transfer, WorkerError, wrap } from "./worker.ts";
+import type { Remote, Sender } from "./worker.ts";
+import type { Tested } from "./testdata/functions_worker.ts";
+import type { SlowStart } from "./testdata/slow_start_worker.ts";
+import type { Throwing } from "./testdata/throwing_worker.ts";
 
 function start() {
-  return connect<typeof api>(new Worker(new URL("./testdata/api_worker.ts", import.meta.url), { type: "module" }));
+  return wrap<Tested>(new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" }));
 }
 
 // caught is what promise rejects with.
@@ -35,10 +37,13 @@ test("calls in flight get each their own answer", async () => {
 });
 
 // Never run: udone check reads it, and each line must be an error.
-export function typeErrors(worker: ReturnType<typeof start>): void {
+export function typeErrors(
+  worker: ReturnType<typeof start>,
+  { callsBack }: Remote<{ callsBack(f: () => void): void }>,
+): void {
   // @ts-expect-error an argument of the wrong type
   worker.add("2", 3);
-  // @ts-expect-error a function the worker does not serve
+  // @ts-expect-error a function the worker does not expose
   worker.subtract(2, 3);
   // @ts-expect-error a signal where the function takes none
   worker.add(2, 3, new AbortController().signal);
@@ -48,11 +53,19 @@ export function typeErrors(worker: ReturnType<typeof start>): void {
   worker.takeOne(new Channel<string>());
   // @ts-expect-error a promise, though the function never returns
   const never: string = worker.fail("range");
-  void [n, never];
+  // A function of any answers any, not an iterable.
+  const parsed: Promise<{ a: number }> = worker.parse("{}");
+  // @ts-expect-error the worker could send what the channel does not take
+  const wide: Sender<number | string> = new Channel<number>();
+  // @ts-expect-error a method of a promise would make the object look like one
+  expose({ then: () => 1 });
+  // @ts-expect-error a function cannot be sent
+  callsBack(() => {});
+  void [n, never, parsed, wide];
 }
 
 test("a script that does not load rejects the calls in flight and later ones", async () => {
-  using worker = connect<typeof api>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
+  using worker = wrap<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
 
   const error = await assertRejects(() => worker.add(1, 1), WorkerError);
   await assertRejects(() => worker.add(1, 1), WorkerError, "did not load");
@@ -61,7 +74,7 @@ test("a script that does not load rejects the calls in flight and later ones", a
 });
 
 test("a script that throws at its top level rejects calls with its message", async () => {
-  using worker = connect<typeof throwing>(
+  using worker = wrap<Throwing>(
     new Worker(new URL("./testdata/throwing_worker.ts", import.meta.url), { type: "module" }),
   );
 
@@ -71,7 +84,7 @@ test("a script that throws at its top level rejects calls with its message", asy
 });
 
 test("a script that does not load rejects the reading of a generator", async () => {
-  using worker = connect<typeof api>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
+  using worker = wrap<Tested>(new Worker(new URL("./testdata/gone_worker.ts", import.meta.url), { type: "module" }));
 
   const read = async (): Promise<void> => {
     for await (const _ of worker.count("gone", 1));
@@ -86,8 +99,8 @@ test("disposing rejects the calls in flight and later ones", async () => {
 
   worker[Symbol.dispose]();
 
-  await assertRejects(() => pending, WorkerError, "terminated");
-  await assertRejects(() => worker.add(1, 1), WorkerError, "terminated");
+  await assertRejects(() => pending, WorkerError, "closed");
+  await assertRejects(() => worker.add(1, 1), WorkerError, "closed");
 });
 
 const errors = [
@@ -95,6 +108,9 @@ const errors = [
   { kind: "dom", type: DOMException, name: "NotFoundError", message: "no such thing" },
   { kind: "custom", type: Error, name: "OurError", message: "ours" },
   { kind: "cause", type: TypeError, name: "TypeError", message: "outer" },
+  { kind: "aggregate", type: AggregateError, name: "AggregateError", message: "all failed" },
+  { kind: "wasm", type: WebAssembly.RuntimeError, name: "RuntimeError", message: "unreachable" },
+  { kind: "odd name", type: Error, name: "Symbol(odd)", message: "named by a symbol" },
 ] as const;
 
 for (const c of errors) {
@@ -114,7 +130,7 @@ test("a thrown error keeps the worker's stack", async () => {
   const error = await caught(worker.fail("range"));
 
   assertInstanceOf(error, RangeError);
-  assert(error.stack?.includes("api_worker"), error.stack);
+  assert(error.stack?.includes("functions_worker"), error.stack);
 });
 
 test("a thrown error keeps its cause, of its class", async () => {
@@ -142,9 +158,9 @@ test("a result that cannot be cloned rejects the call", async () => {
   assertEquals(error.name, "DataCloneError");
 });
 
-test("an uncaught error in a worker that serves leaves it answering", async () => {
-  const raw = new Worker(new URL("./testdata/api_worker.ts", import.meta.url), { type: "module" });
-  using worker = connect<typeof api>(raw);
+test("an uncaught error once the worker answers leaves it answering", async () => {
+  const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
+  using worker = wrap<Tested>(raw);
   const reported = new Promise<string>((resolve) => {
     raw.addEventListener("error", (event) => {
       event.preventDefault(); // or the page reports it, which fails the test
@@ -281,8 +297,8 @@ test("a generator outlives an async function that returns it", async () => {
 });
 
 test("the app's own messages on the worker are left alone", async () => {
-  const raw = new Worker(new URL("./testdata/api_worker.ts", import.meta.url), { type: "module" });
-  using worker = connect<typeof api>(raw);
+  const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
+  using worker = wrap<Tested>(raw);
 
   raw.postMessage({ type: "call", id: 1, name: "fail", args: ["range"], signals: [] });
   raw.postMessage(null);
@@ -414,4 +430,237 @@ test("a channel waits on synctest's clock", async (t) => {
 
     assertEquals(await got, 7);
   });
+});
+
+test("calls made while the script awaits at its top level are answered", async () => {
+  using worker = wrap<SlowStart>(
+    new Worker(new URL("./testdata/slow_start_worker.ts", import.meta.url), { type: "module" }),
+  );
+
+  assertEquals(await Promise.all([worker.add(1, 2), worker.add(3, 4)]), [3, 7]);
+});
+
+test("two wrappers of one worker each get their own answers", async () => {
+  const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
+  using first = wrap<Tested>(raw);
+  using second = wrap<Tested>(raw);
+
+  assertEquals(await Promise.all([first.add(1, 1), second.add(10, 10)]), [2, 20]);
+});
+
+test("a worker wrapped after it has started answers", async () => {
+  const raw = new Worker(new URL("./testdata/functions_worker.ts", import.meta.url), { type: "module" });
+  using first = wrap<Tested>(raw);
+  await first.add(1, 1);
+
+  using late = wrap<Tested>(raw);
+
+  assertEquals(await late.add(2, 2), 4);
+});
+
+test("a worker exposes its functions once", async () => {
+  using worker = start();
+
+  const error = await caught(worker.exposeAgain());
+
+  assertEquals(String(error), "Error: this worker has exposed its functions already");
+});
+
+test("close terminates the worker, and says that it did", async () => {
+  const worker = start();
+  const pending = caught(worker.untilAborted("closed", new AbortController().signal));
+
+  close(worker);
+
+  const error = await pending;
+  assertInstanceOf(error, WorkerError);
+  assertEquals(error.reason, "closed");
+});
+
+test("an aggregate error keeps its errors", async () => {
+  using worker = start();
+
+  const error = await caught(worker.fail("aggregate"));
+
+  assertInstanceOf(error, AggregateError);
+  assertInstanceOf(error.errors[0], RangeError);
+  assertEquals(error.errors[1], "second");
+});
+
+test("a thrown value that cannot be sent arrives as text", async () => {
+  using worker = start();
+
+  assertEquals(await caught(worker.fail("odd value")), "[object Object]");
+});
+
+test("an abort whose reason cannot be sent still rejects the call", async () => {
+  using worker = start();
+  const stop = new AbortController();
+  const reason = Object.assign(Object.create(null), { cannotBeSent() {} });
+  const pending = caught(worker.untilAborted("odd reason", stop.signal));
+
+  stop.abort(reason);
+
+  assertEquals(await pending, reason);
+});
+
+test("aborting ends a generator's cleanup after its reader left", async () => {
+  using worker = start();
+  const stop = new AbortController();
+  const left = (async (): Promise<void> => {
+    for await (const _ of worker.cleansUp(stop.signal)) break;
+  })();
+  while ((await worker.seen()).length === 0);
+
+  stop.abort();
+
+  await left;
+  assertEquals(await worker.seen(), ["cleaning up", "cleaned up"]);
+});
+
+test("closing the worker inside a loop lets the loop be left", async () => {
+  const worker = start();
+
+  for await (const _ of worker.count("closed", 3)) {
+    close(worker);
+    break;
+  }
+});
+
+test("a generator nobody reads is no uncaught error when it is stopped", async () => {
+  const uncaught: unknown[] = [];
+  const listen = (event: PromiseRejectionEvent): void => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    uncaught.push(event.reason);
+  };
+  addEventListener("unhandledrejection", listen, { capture: true });
+  const worker = start();
+  const stop = new AbortController();
+
+  worker.count("aborted", 1, stop.signal);
+  stop.abort();
+  worker.count("closed", 1);
+  close(worker);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  removeEventListener("unhandledrejection", listen, { capture: true });
+  assertEquals(uncaught, []);
+});
+
+test("a generator behind a promise is read as one", async () => {
+  using worker = start();
+  const read: number[] = [];
+
+  for await (const n of worker.later()) read.push(n);
+
+  assertEquals(read, [1, 2]);
+});
+
+test("an iterator with next alone rejects the read", async () => {
+  using worker = start();
+
+  const error = await caught((async (): Promise<void> => {
+    for await (const _ of await worker.bare());
+  })());
+
+  assertInstanceOf(error, RangeError);
+});
+
+test("reads made at once are answered in order", async () => {
+  using worker = start();
+  const values = worker.count("at once", 3)[Symbol.asyncIterator]();
+
+  const read = await Promise.all([values.next(), values.next(), values.next(), values.next(), values.next()]);
+
+  assertEquals(read.map((r) => r.value), [1, 2, 3, undefined, undefined]);
+});
+
+test("views of one buffer transfer it together", async () => {
+  using worker = start();
+  const buffer = new ArrayBuffer(8);
+
+  const length = await worker.lengths(
+    transfer(new Uint8Array(buffer, 0, 4), [buffer]),
+    transfer(new Uint8Array(buffer, 4), [buffer]),
+  );
+
+  assertEquals([length, buffer.byteLength], [8, 0]);
+});
+
+test("an object transferred itself is not taken for a channel", async () => {
+  using worker = start();
+  const { port1 } = new MessageChannel();
+  Object.assign(port1, { send() {} }); // it has close already
+
+  assertEquals(await worker.portReceived(transfer(port1, [port1])), true);
+});
+
+test("an aborted call takes no more from its channel", async () => {
+  using worker = start();
+  const stop = new AbortController();
+  const input = new Channel<number>();
+  const sum = caught(worker.sum(input, stop.signal));
+  await input.send(1);
+  stop.abort();
+  await sum;
+  await worker.add(0, 0); // by now the call has asked for the next
+
+  const own = input.receive();
+  await input.send(2);
+
+  assertEquals(await own, [2, true]);
+});
+
+test("a call that returned takes no more from its channel", async () => {
+  using worker = start();
+  const input = new Channel<number>();
+  await worker.leaveReceiving(input);
+  await worker.add(0, 0);
+
+  const own = input.receive();
+  await input.send(2);
+
+  assertEquals(await own, [2, true]);
+  assertEquals(await worker.seen(), ["the call this channel was passed to is over"]);
+});
+
+test("what a call sent last still arrives after it returns", async () => {
+  using worker = start();
+  const output = new Channel<number>(1);
+
+  await worker.putAndClose(output, 7);
+
+  assertEquals(await drain(output), [7]);
+});
+
+test("a call's channels are let go when it is over, or was never sent", async () => {
+  using worker = start();
+  let made = 0;
+  let closed = 0;
+  const Native = globalThis.MessageChannel;
+  const nativeClose = MessagePort.prototype.close;
+  await worker.add(0, 0);
+  globalThis.MessageChannel = class extends Native {
+    constructor() {
+      super();
+      made++;
+    }
+  };
+  MessagePort.prototype.close = function (): void {
+    closed++;
+    nativeClose.call(this);
+  };
+  try {
+    await worker.takeOne(Channel.from([1]));
+    await caught(worker.fail("range"));
+    // reason: what the types do not let through, to have the call not sent.
+    await caught(Reflect.apply(worker.takeOne, undefined, [new Channel<number>(), () => {}]));
+    await worker.add(0, 0);
+  } finally {
+    globalThis.MessageChannel = Native;
+    MessagePort.prototype.close = nativeClose;
+  }
+
+  assertEquals([made, closed], [2, 2]);
 });

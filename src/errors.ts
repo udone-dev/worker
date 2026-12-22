@@ -11,6 +11,7 @@ interface SentErrorParts {
   readonly message: string;
   readonly stack: string | undefined;
   readonly cause: SentError | undefined;
+  readonly errors: readonly SentError[] | undefined; // an AggregateError's
 }
 
 const classes: ReadonlyMap<string, new (message: string) => Error> = new Map<string, new (message: string) => Error>([
@@ -20,9 +21,12 @@ const classes: ReadonlyMap<string, new (message: string) => Error> = new Map<str
   ["SyntaxError", SyntaxError],
   ["TypeError", TypeError],
   ["URIError", URIError],
+  ["CompileError", WebAssembly.CompileError],
+  ["LinkError", WebAssembly.LinkError],
+  ["RuntimeError", WebAssembly.RuntimeError],
 ]);
 
-/** Takes a thrown value apart for sending. */
+/** Takes a thrown value apart for sending. Whatever was thrown, the result can be sent. */
 export function packError(thrown: unknown): SentError {
   return pack(thrown, new Set());
 }
@@ -30,17 +34,18 @@ export function packError(thrown: unknown): SentError {
 // seen holds the errors above this one: a cause may lead back to one.
 function pack(thrown: unknown, seen: ReadonlySet<unknown>): SentError {
   if (!(thrown instanceof Error)) {
-    return { kind: "value", value: cloneable(thrown) ? thrown : String(thrown) };
+    return { kind: "value", value: cloneable(thrown) ? thrown : text(thrown) };
   }
+  const within = new Set([...seen, thrown]);
   const { cause } = thrown;
+  const inner: unknown[] | undefined = thrown instanceof AggregateError ? thrown.errors : undefined;
   return {
     kind: thrown instanceof DOMException ? "dom" : "error",
-    name: thrown.name,
-    message: thrown.message,
-    stack: thrown.stack,
-    cause: cause === undefined || seen.has(cause) || cause === thrown
-      ? undefined
-      : pack(cause, new Set([...seen, thrown])),
+    name: text(thrown.name),
+    message: text(thrown.message),
+    stack: thrown.stack === undefined ? undefined : text(thrown.stack),
+    cause: cause === undefined || within.has(cause) ? undefined : pack(cause, within),
+    errors: inner?.filter((e) => !within.has(e)).map((e) => pack(e, within)),
   };
 }
 
@@ -54,12 +59,19 @@ function cloneable(value: unknown): boolean {
   }
 }
 
+function text(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    // reason: an object may have no toString, or one that throws.
+    return Object.prototype.toString.call(value);
+  }
+}
+
 /** Puts a sent error together again: of its class if built in, or an Error with its name. */
 export function unpackError(sent: SentError): unknown {
   if (sent.kind === "value") return sent.value;
-  const error = sent.kind === "dom"
-    ? new DOMException(sent.message, sent.name)
-    : new (classes.get(sent.name) ?? Error)(sent.message);
+  const error = make(sent);
   const define = (key: string, value: unknown): void => {
     Object.defineProperty(error, key, { value, configurable: true, writable: true });
   };
@@ -67,4 +79,10 @@ export function unpackError(sent: SentError): unknown {
   if (sent.stack !== undefined) define("stack", sent.stack);
   if (sent.cause !== undefined) define("cause", unpackError(sent.cause));
   return error;
+}
+
+function make(sent: SentErrorParts): Error {
+  if (sent.kind === "dom") return new DOMException(sent.message, sent.name);
+  if (sent.errors !== undefined) return new AggregateError(sent.errors.map(unpackError), sent.message);
+  return new (classes.get(sent.name) ?? Error)(sent.message);
 }

@@ -1,11 +1,11 @@
-import { serve, transfer } from "../worker.ts";
+import { expose, transfer } from "../worker.ts";
 import type { Receiver, Sender } from "../worker.ts";
 
 // What the tests see of the functions that go on after the page stops
 // listening: each function's own record of it.
 const seen: string[] = [];
 
-export const api = serve({
+const functions = expose({
   add: (a: number, b: number): number => a + b,
   addLater: async (a: number, b: number): Promise<number> => {
     await new Promise((resolve) => setTimeout(resolve, 3_000));
@@ -20,7 +20,7 @@ export const api = serve({
     setTimeout(() => seen.push(`left ${out.byteLength}`), 0);
     return out;
   },
-  fail(kind: "range" | "dom" | "custom" | "cause" | "string"): never {
+  fail(kind: "range" | "dom" | "custom" | "cause" | "string" | "aggregate" | "wasm" | "odd name" | "odd value"): never {
     switch (kind) {
       case "range":
         throw new RangeError("out of range");
@@ -32,6 +32,14 @@ export const api = serve({
         throw new TypeError("outer", { cause: new RangeError("inner") });
       case "string":
         throw "plain";
+      case "aggregate":
+        throw new AggregateError([new RangeError("first"), "second"], "all failed");
+      case "wasm":
+        throw new WebAssembly.RuntimeError("unreachable");
+      case "odd name":
+        throw Object.assign(new Error("named by a symbol"), { name: Symbol("odd") });
+      case "odd value":
+        throw Object.assign(Object.create(null), { cannotBeSent() {} });
     }
   },
   uncloneable: (): unknown => () => {},
@@ -46,6 +54,19 @@ export const api = serve({
   async takeOne(input: Receiver<number>, signal?: AbortSignal): Promise<number | undefined> {
     const [value] = await input.receive(signal === undefined ? {} : { signal });
     return value;
+  },
+  // Leaves a receive behind when it returns.
+  leaveReceiving(input: Receiver<number>): void {
+    input.receive().then(([n]) => seen.push(`late ${n}`), (error: Error) => seen.push(error.message));
+  },
+  sum: async (input: Receiver<number>, _signal: AbortSignal): Promise<number> => {
+    let total = 0;
+    for await (const n of input) total += n;
+    return total;
+  },
+  putAndClose(output: Sender<number>, n: number): void {
+    void output.send(n);
+    output.close();
   },
   put: (output: Sender<number>, n: number): Promise<void> => output.send(n),
   async putBuffer(output: Sender<ArrayBuffer>): Promise<number> {
@@ -71,6 +92,36 @@ export const api = serve({
       seen.push(`${tag} ended${signal?.aborted ? " aborted" : ""}`);
     }
   },
+  // Waits for signal in a finally block, as one that flushes with a deadline.
+  async *cleansUp(signal: AbortSignal): AsyncGenerator<number> {
+    try {
+      yield 1;
+      yield 2;
+    } finally {
+      seen.push("cleaning up");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      seen.push("cleaned up");
+    }
+  },
+  later: async (): Promise<AsyncGenerator<number>> => (async function* () {
+    yield 1;
+    yield 2;
+  })(),
+  // An iterator with next alone, as some libraries' are.
+  bare(): AsyncIterableIterator<number> {
+    return {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next: () => Promise.reject(new RangeError("bare")),
+    };
+  },
+  lengths: (a: Uint8Array, b: Uint8Array): number => a.length + b.length,
+  portReceived: (port: MessagePort): boolean => port instanceof MessagePort,
+  parse: (json: string) => JSON.parse(json),
+  exposeAgain(): void {
+    expose({});
+  },
   async *failAfter(n: number): AsyncGenerator<number> {
     for (let i = 1; i <= n; i++) yield i;
     throw new RangeError("ran out");
@@ -81,3 +132,5 @@ export const api = serve({
     }, 0);
   },
 });
+
+export type Tested = typeof functions;
