@@ -1,0 +1,13 @@
+{
+  "name": "github.com/udone-dev/worker",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/worker.ts"
+  },
+  "devDependencies": {
+    "@okdaichi/golikejs": "jsr:^0.10.0",
+    "@std/assert": "jsr:^1.0.0",
+    "github.com/udone-dev/synctest": "git:^0.4.1"
+  }
+}
