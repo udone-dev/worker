@@ -1,15 +1,21 @@
 import type { Receiver } from "./channel.ts";
 
-/** An object of functions, as a worker exposes it: none is then, a promise's method, which would make it look like one. */
-export type Functions<T> = { readonly [K in keyof T]: K extends "then" ? never : (...args: never[]) => unknown };
+/**
+ * Functions a worker exposes, in an object or a module. None is then, a
+ * promise's method, which would make it look like one, or close, Remote's own.
+ */
+export type Functions<T> = { readonly [K in keyof T]: K extends "then" | "close" ? never : (...args: never[]) => unknown };
 
 /** The page's side of a function: a call returns a promise, or an async iterable for an async generator. */
 export type RemoteFunction<F> = F extends (...args: infer A) => infer R
   ? (...args: { [I in keyof A]: Passed<A[I]> }) => Answered<R>
   : never;
 
-/** The page's side of the functions T a worker exposes. Disposing of it is as close. */
-export type Remote<T> = { readonly [K in keyof T]: RemoteFunction<T[K]> } & Disposable;
+/** The page's side of the functions T a worker exposes. */
+export type Remote<T> = { readonly [K in keyof T]: RemoteFunction<T[K]> } & Disposable & {
+  /** Terminates the worker, as disposing of this does. Its calls reject with a WorkerError. */
+  close(): void;
+};
 
 // What the page passes for an argument of type A. For a channel to receive
 // from, only receive is used: the worker's end has an iterator of its own. A

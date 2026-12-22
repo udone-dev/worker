@@ -1,30 +1,32 @@
 # worker
 
-Call functions in a web worker, with types. The worker exposes an object of functions; the page wraps the `Worker` and calls them. No dependencies, about 4 kB.
+Call functions in a web worker, with types. Write the functions in a module, and import it from a worker. No dependencies, about 4 kB.
+
+```ts
+// src/mixer.ts
+export function mix(a: Float32Array, b: Float32Array): Float32Array {
+  return a.map((x, i) => x + b[i]);
+}
+```
 
 ```ts
 // src/mixer.worker.ts
-import { expose } from "github.com/udone-dev/worker";
+import { exposeWorker } from "github.com/udone-dev/worker";
+import * as mixer from "./mixer.ts";
 
-const mixer = expose({
-  mix(a: Float32Array, b: Float32Array): Float32Array {
-    return a.map((x, i) => x + b[i]);
-  },
-});
-
-export type Mixer = typeof mixer;
+exposeWorker(mixer);
 ```
 
 ```ts
 // src/main.ts
-import { wrap } from "github.com/udone-dev/worker";
-import type { Mixer } from "./mixer.worker.ts";
+import { importWorker } from "github.com/udone-dev/worker";
+import type * as Mixer from "./mixer.ts";
 
-const mixer = wrap<Mixer>(new Worker(new URL("./mixer.worker.ts", import.meta.url), { type: "module" }));
+const mixer = importWorker<typeof Mixer>(new Worker(new URL("./mixer.worker.ts", import.meta.url), { type: "module" }));
 const out = await mixer.mix(new Float32Array([1, 2]), new Float32Array([3, 4]));
 ```
 
-`import type` is erased, so the page does not load the worker's code. `new Worker(new URL(…))` stays in the app, where bundlers look for it.
+`import type` is erased, so the page does not load the worker's code. The module exports functions alone, and can be tested without a worker. `new Worker(new URL(…))` stays in the app, where bundlers look for it.
 
 ## What it does
 
@@ -54,16 +56,18 @@ In an app built with [udone](https://udone.dev), later than 0.6.1:
 
 A call rejects with what the function throws. A `RangeError`, `TypeError` and the like, an `AggregateError`, WebAssembly's errors and a `DOMException` keep their class, and every error its name, message, cause and the worker's stack. An error of another class, such as the app's own, arrives as an `Error` with its name.
 
-A worker that does not start, because its script does not load or something throws before it calls `expose`, rejects its calls with a `WorkerError` whose `reason` is `"failed"`. Call `wrap` once, right after `new Worker()`, so that it hears of the failure. The script may `await` before it calls `expose`: calls wait for it.
+A worker that does not start, because its script does not load or something throws before it calls `exposeWorker`, rejects its calls with a `WorkerError` whose `reason` is `"failed"`. Call `importWorker` once, right after `new Worker()`, so that it hears of the failure. The script may `await` before it calls `exposeWorker`: calls wait for it.
 
 ## Closing
 
 ```ts
-close(mixer);                // terminates the worker
-using mixer = wrap<Mixer>(…); // or at the end of the block
+mixer.close();                               // terminates the worker
+using mixer = importWorker<typeof Mixer>(…); // or at the end of the block
 ```
 
-Calls in flight, and later ones, reject with a `WorkerError` whose `reason` is `"closed"`. Do not end the worker by `worker.terminate()` or, inside it, `self.close()`: the browser tells nobody, and calls would wait forever. So would calls into a script that never calls `expose`.
+Calls in flight, and later ones, reject with a `WorkerError` whose `reason` is `"closed"`. Do not end the worker by `worker.terminate()` or, inside it, `self.close()`: the browser tells nobody, and calls would wait forever. So would calls into a script that never calls `exposeWorker`.
+
+So a worker exposes no function named `close`: it is a type error, and an error when the worker starts.
 
 ## Cancelling
 
@@ -97,9 +101,9 @@ To send values both ways while a function runs, pass it channels, as a Go functi
 
 ```ts
 // worker
-import { expose, type Receiver, type Sender } from "github.com/udone-dev/worker";
+import { exposeWorker, type Receiver, type Sender } from "github.com/udone-dev/worker";
 
-const gain = expose({
+const gain = exposeWorker({
   async run(input: Receiver<Float32Array>, output: Sender<Float32Array>): Promise<void> {
     for await (const samples of input) await output.send(samples.map((s) => s * 2));
   },
